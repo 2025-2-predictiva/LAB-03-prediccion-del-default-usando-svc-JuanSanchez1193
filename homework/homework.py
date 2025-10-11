@@ -96,14 +96,15 @@
 # {'type': 'cm_matrix', 'dataset': 'test', 'true_0': {"predicted_0": 15562, "predicte_1": 650}, 'true_1': {"predicted_0": 2490, "predicted_1": 1420}}
 #
 import os
-import json
 import gzip
+import json
 import pickle
 import pandas as pd
+import numpy as np
 from sklearn.compose import ColumnTransformer
+from sklearn.decomposition import PCA
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
-from sklearn.decomposition import PCA
 from sklearn.feature_selection import SelectKBest, f_classif
 from sklearn.svm import SVC
 from sklearn.model_selection import GridSearchCV
@@ -112,138 +113,167 @@ from sklearn.metrics import (
     recall_score,
     f1_score,
     balanced_accuracy_score,
-    make_scorer,
     confusion_matrix
 )
 
-# ---------------------------------------------------------------
-# 1. Carga de datos
-# ---------------------------------------------------------------
-path_test = "files/input/test_data.csv.zip"
-path_train = "files/input/train_data.csv.zip"
+# ==============================================================
+# 1. Cargar datos
+# ==============================================================
 
-test_data = pd.read_csv(path_test, compression="zip", index_col=False)
-train_data = pd.read_csv(path_train, compression="zip", index_col=False)
+# Importo test y train
+test_data = pd.read_csv("files/input/test_data.csv.zip", compression="zip")
+train_data = pd.read_csv("files/input/train_data.csv.zip", compression="zip")
 
-# ---------------------------------------------------------------
-# 2. Limpieza y preparación básica
-# ---------------------------------------------------------------
-# Renombrar la columna objetivo
-col_rename = {"default payment next month": "default"}
-for df in [train_data, test_data]:
-    df.rename(columns=col_rename, inplace=True)
-    df.drop(columns=["ID"], inplace=True)
-    df.query("MARRIAGE != 0 and EDUCATION != 0", inplace=True)
-    df["EDUCATION"] = df["EDUCATION"].clip(upper=4)
+# Renombrar columna objetivo
+test_data = test_data.rename(columns={'default payment next month': 'default'})
+train_data = train_data.rename(columns={'default payment next month': 'default'})
 
-# ---------------------------------------------------------------
-# 3. Separar variables predictoras y objetivo
-# ---------------------------------------------------------------
-y_train = train_data.pop("default")
-y_test = test_data.pop("default")
-X_train, X_test = train_data, test_data
+# Eliminar columna ID
+test_data = test_data.drop(columns=['ID'])
+train_data = train_data.drop(columns=['ID'])
 
-# ---------------------------------------------------------------
-# 4. Definir el pipeline del modelo
-# ---------------------------------------------------------------
-cat_vars = ["SEX", "EDUCATION", "MARRIAGE"]
-num_vars = [col for col in X_train.columns if col not in cat_vars]
+# Limpiar valores de EDUCATION y MARRIAGE
+train_data = train_data.loc[train_data["MARRIAGE"] != 0]
+train_data = train_data.loc[train_data["EDUCATION"] != 0]
+test_data = test_data.loc[test_data["MARRIAGE"] != 0]
+test_data = test_data.loc[test_data["EDUCATION"] != 0]
 
-preprocessor = ColumnTransformer([
-    ("categorical", OneHotEncoder(), cat_vars),
-    ("numeric", StandardScaler(), num_vars)
-])
+# Valores > 4 en EDUCATION se agrupan como 4
+train_data["EDUCATION"] = train_data["EDUCATION"].apply(lambda x: 4 if x > 4 else x)
+test_data["EDUCATION"] = test_data["EDUCATION"].apply(lambda x: 4 if x > 4 else x)
 
-pipeline = Pipeline([
-    ("preprocessor", preprocessor),
-    ("pca", PCA()),
-    ("feature_selection", SelectKBest(score_func=f_classif)),
-    ("classifier", SVC(kernel="rbf", random_state=42))
-])
+# Dividir en X y y
+x_train = train_data.drop(columns="default")
+y_train = train_data["default"]
+x_test = test_data.drop(columns="default")
+y_test = test_data["default"]
 
-# ---------------------------------------------------------------
-# 5. Configurar GridSearchCV para la validación cruzada
-# ---------------------------------------------------------------
+# ==============================================================
+# 2. Crear pipeline
+# ==============================================================
+
+categorical_features = ["SEX", "EDUCATION", "MARRIAGE"]
+numerical_features = [col for col in x_train.columns if col not in categorical_features]
+
+# Preprocesamiento
+preprocessor = ColumnTransformer(
+    transformers=[
+        ("categorical", OneHotEncoder(), categorical_features),
+        ("scaler", StandardScaler(), numerical_features),
+    ]
+)
+
+pipeline = Pipeline(
+    steps=[
+        ("preprocessor", preprocessor),
+        ("pca", PCA()),
+        ("feature_selection", SelectKBest(score_func=f_classif)),
+        ("classifier", SVC(random_state=42)),
+    ]
+)
+
+# ==============================================================
+# 3. Configurar GridSearchCV
+# ==============================================================
+
 param_grid = {
-    "pca__n_components": [20, X_train.shape[1] - 2],
+    "pca__n_components": [20, x_train.shape[1] - 2],
     "feature_selection__k": [12],
-    "classifier__gamma": [0.1]
+    "classifier__kernel": ["rbf"],
+    "classifier__gamma": [0.1],
 }
 
 model = GridSearchCV(
     estimator=pipeline,
     param_grid=param_grid,
     cv=10,
-    scoring=make_scorer(balanced_accuracy_score),
+    scoring="balanced_accuracy",
     n_jobs=-1,
     refit=True,
-    verbose=1
 )
 
-# ---------------------------------------------------------------
-# 6. Entrenar el modelo
-# ---------------------------------------------------------------
-model.fit(X_train, y_train)
+# Entrenar modelo
+model.fit(x_train, y_train)
 
-# ---------------------------------------------------------------
-# 7. Guardar el modelo comprimido
-# ---------------------------------------------------------------
+# ==============================================================
+# 4. Guardar modelo (GridSearchCV completo)
+# ==============================================================
+
 os.makedirs("files/models", exist_ok=True)
 model_path = "files/models/model.pkl.gz"
 
-with gzip.open(model_path, "wb") as f:
-    pickle.dump(model, f)
+with gzip.open(model_path, "wb") as file:
+    pickle.dump(model, file)
 
-print(f"Modelo guardado exitosamente en: {model_path}")
+# ==============================================================
+# 5. Calcular métricas y guardar
+# ==============================================================
 
-# ---------------------------------------------------------------
-# 8. Calcular y guardar métricas
-# ---------------------------------------------------------------
-def calculate_metrics(model, X, y, dataset_name):
-    y_pred = model.predict(X)
-    return {
+def calculate_and_save_metrics(model, X_train, X_test, y_train, y_test):
+    y_train_pred = model.predict(X_train)
+    y_test_pred = model.predict(X_test)
+
+    metrics_train = {
         "type": "metrics",
-        "dataset": dataset_name,
-        "precision": precision_score(y, y_pred, zero_division=0),
-        "balanced_accuracy": balanced_accuracy_score(y, y_pred),
-        "recall": recall_score(y, y_pred, zero_division=0),
-        "f1_score": f1_score(y, y_pred, zero_division=0)
+        "dataset": "train",
+        "precision": precision_score(y_train, y_train_pred, zero_division=0),
+        "balanced_accuracy": balanced_accuracy_score(y_train, y_train_pred),
+        "recall": recall_score(y_train, y_train_pred, zero_division=0),
+        "f1_score": f1_score(y_train, y_train_pred, zero_division=0),
     }
 
-# ---------------------------------------------------------------
-# 9. Calcular matrices de confusión
-# ---------------------------------------------------------------
-def calculate_confusion_matrix_entry(model, X, y, dataset_name):
-    y_pred = model.predict(X)
-    cm = confusion_matrix(y, y_pred)
-    return {
-        "type": "cm_matrix",
-        "dataset": dataset_name,
-        "true_0": {"predicted_0": int(cm[0, 0]), "predicted_1": int(cm[0, 1])},
-        "true_1": {"predicted_0": int(cm[1, 0]), "predicted_1": int(cm[1, 1])}
+    metrics_test = {
+        "type": "metrics",
+        "dataset": "test",
+        "precision": precision_score(y_test, y_test_pred, zero_division=0),
+        "balanced_accuracy": balanced_accuracy_score(y_test, y_test_pred),
+        "recall": recall_score(y_test, y_test_pred, zero_division=0),
+        "f1_score": f1_score(y_test, y_test_pred, zero_division=0),
     }
 
-# ---------------------------------------------------------------
-# 10. Guardar resultados en un JSON (una línea por entrada)
-# ---------------------------------------------------------------
-def save_results(model, X_train, X_test, y_train, y_test):
     os.makedirs("files/output", exist_ok=True)
     output_path = "files/output/metrics.json"
 
-    entries = [
-        calculate_metrics(model, X_train, y_train, "train"),
-        calculate_metrics(model, X_test, y_test, "test"),
-        calculate_confusion_matrix_entry(model, X_train, y_train, "train"),
-        calculate_confusion_matrix_entry(model, X_test, y_test, "test")
-    ]
-
     with open(output_path, "w") as f:
-        for entry in entries:
-            f.write(json.dumps(entry) + "\n")
+        f.write(json.dumps(metrics_train) + "\n")
+        f.write(json.dumps(metrics_test) + "\n")
 
-    print(f"Métricas y matrices guardadas en: {output_path}")
 
-# ---------------------------------------------------------------
-# 11. Ejecutar todo el proceso de evaluación
-# ---------------------------------------------------------------
-save_results(model, X_train, X_test, y_train, y_test)
+# ==============================================================
+# 6. Calcular matrices de confusión y guardar
+# ==============================================================
+
+def calculate_and_save_confusion_matrices(model, X_train, X_test, y_train, y_test):
+    y_train_pred = model.predict(X_train)
+    y_test_pred = model.predict(X_test)
+
+    cm_train = confusion_matrix(y_train, y_train_pred)
+    cm_test = confusion_matrix(y_test, y_test_pred)
+
+    def format_cm(cm, dataset):
+        return {
+            "type": "cm_matrix",
+            "dataset": dataset,
+            "true_0": {
+                "predicted_0": int(cm[0, 0]),
+                "predicted_1": int(cm[0, 1]),
+            },
+            "true_1": {
+                "predicted_0": int(cm[1, 0]),
+                "predicted_1": int(cm[1, 1]),
+            },
+        }
+
+    output_path = "files/output/metrics.json"
+    with open(output_path, "a") as f:
+        f.write(json.dumps(format_cm(cm_train, "train")) + "\n")
+        f.write(json.dumps(format_cm(cm_test, "test")) + "\n")
+
+
+# ==============================================================
+# 7. Ejecutar funciones
+# ==============================================================
+
+calculate_and_save_metrics(model, x_train, x_test, y_train, y_test)
+calculate_and_save_confusion_matrices(model, x_train, x_test, y_train, y_test)
+
